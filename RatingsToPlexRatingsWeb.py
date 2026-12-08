@@ -9,6 +9,7 @@ import secrets
 import ssl
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
@@ -541,6 +542,7 @@ def api_update_ratings():
         "-FORCEOVERWRITE-": data.get("forceOverwrite", False),
         "-DRYRUN-": data.get("dryRun", False),
         "-ALLLIBS-": all_libs,
+        "-DISCOVER-": bool(data.get("includeDiscover", False)),
     }
 
     # Reset progress tracking — use expected count of items that will actually
@@ -796,6 +798,7 @@ def api_preview_items():
         "-FORCEOVERWRITE-": data.get("forceOverwrite", False),
         "-DRYRUN-": True,
         "-ALLLIBS-": all_libs,
+        "-DISCOVER-": bool(data.get("includeDiscover", False)),
     }
 
     try:
@@ -827,7 +830,14 @@ def api_plex_image():
     if not ctrl.plex_connection or not ctrl.plex_connection.server:
         return "Not connected", 400
     server = ctrl.plex_connection.server
-    url = server.url(thumb, includeToken=True)
+    if thumb.startswith("https://"):
+        parsed = urllib.parse.urlparse(thumb)
+        hostname = (parsed.hostname or "").lower()
+        if hostname != "plex.tv" and not hostname.endswith(".plex.tv"):
+            return "Unsupported image host", 400
+        url = thumb
+    else:
+        url = server.url(thumb, includeToken=True)
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE

@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import math
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ class ImportOptions:
     mark_watched: bool = False
     dry_run: bool = False
     all_libraries: bool = False
+    include_discover: bool = False
 
     @classmethod
     def from_values(cls, values: Dict[str, Any]) -> "ImportOptions":
@@ -56,6 +58,7 @@ class ImportOptions:
             mark_watched=bool(values.get("-WATCHED-", False)),
             dry_run=bool(values.get("-DRYRUN-", False)),
             all_libraries=bool(values.get("-ALLLIBS-", False)),
+            include_discover=bool(values.get("-DISCOVER-", False)),
         )
 
 
@@ -91,6 +94,7 @@ class MatchedRow:
     section: Any = None
     status: Optional[str] = None
     reason: str = ""
+    is_discover: bool = False
 
 
 @dataclass
@@ -106,6 +110,7 @@ class PlanItem:
     plex_item: Any = field(default=None, repr=False)
     section: Any = field(default=None, repr=False)
     reason: str = ""
+    is_discover: bool = False
 
     def to_preview_dict(self) -> Dict[str, Any]:
         return {
@@ -116,6 +121,7 @@ class PlanItem:
             "newRating": self.new_rating,
             "currentRating": self.current_rating,
             "thumb": self.thumb,
+            "isDiscover": self.is_discover,
         }
 
     def failure_record(self, reason: Optional[str] = None) -> Dict[str, str]:
@@ -171,9 +177,19 @@ class RatingsImportPipeline:
     stages. Applying a plan never performs a second match.
     """
 
-    def __init__(self, server: Any, log: Optional[Callable[[str], None]] = None):
+    def __init__(
+        self,
+        server: Any,
+        log: Optional[Callable[[str], None]] = None,
+        account: Any = None,
+        discover_cache: Optional[Dict[Tuple[str, Optional[str]], Sequence[Any]]] = None,
+    ):
         self.server = server
         self.log = log or (lambda _message: None)
+        self.account = account
+        self._discover_cache: Dict[Tuple[str, Optional[str]], Sequence[Any]] = (
+            discover_cache if discover_cache is not None else {}
+        )
 
     def parse(
         self,
@@ -266,6 +282,7 @@ class RatingsImportPipeline:
         validated_rows: Sequence[ValidatedRow],
         sections: Sequence[Any],
         source: str,
+        include_discover: bool = False,
     ) -> Sequence[MatchedRow]:
         if not validated_rows:
             return []
@@ -295,6 +312,9 @@ class RatingsImportPipeline:
                     year = str(getattr(item, "year", "") or "")
                     title_lookup.setdefault((title, year), (item, section))
 
+        if include_discover and self.account is not None:
+            self._prefetch_discover(validated_rows, guid_lookup, title_lookup, source)
+
         matched_rows: List[MatchedRow] = []
         for validated in validated_rows:
             if validated.status:
@@ -311,6 +331,16 @@ class RatingsImportPipeline:
             else:
                 match = title_lookup.get((parsed.title.lower(), parsed.year))
             if not match:
+                if include_discover and self.account is not None:
+                    discover_item = self._match_discover(parsed, source)
+                    if discover_item is not None:
+                        matched_rows.append(MatchedRow(
+                            validated=validated,
+                            plex_item=discover_item,
+                            section=None,
+                            is_discover=True,
+                        ))
+                        continue
                 reason = (
                     "Not found in Plex by GUID"
                     if source == "IMDb"
@@ -377,6 +407,7 @@ class RatingsImportPipeline:
                 plex_item=item,
                 section=matched.section,
                 reason=matched.reason,
+                is_discover=matched.is_discover,
             ))
         return ImportPlan(
             source=options.source,
@@ -395,7 +426,12 @@ class RatingsImportPipeline:
         sections = self._resolve_sections(selected_library, options.all_libraries)
         parsed = self.parse(filepath, options, max_items=max_items)
         validated = self.validate(parsed)
-        matched = self.match(validated, sections, options.source)
+        matched = self.match(
+            validated,
+            sections,
+            options.source,
+            include_discover=options.include_discover,
+        )
         return self.plan(matched, parsed, options)
 
     def apply(self, plan: ImportPlan) -> ApplyResult:
@@ -435,23 +471,30 @@ class RatingsImportPipeline:
 
             try:
                 star_form = item.new_rating / 2.0
+                discover_suffix = " (Discover)" if item.is_discover else ""
                 if plan.options.dry_run:
                     message = (
-                        f'[DRY RUN] Would update "{item.title} ({item.year})" '
+                        f'[DRY RUN] Would update "{item.title} ({item.year})"{discover_suffix} '
                         f'to {item.new_rating} ({star_form:.1f}\u2605)'
                     )
                     if plan.options.mark_watched:
                         message += " and mark watched"
                     self.log(message)
                 else:
-                    item.plex_item.rate(rating=item.new_rating)
+                    if item.is_discover:
+                        self._rate_discover_item(item.plex_item, item.new_rating)
+                    else:
+                        item.plex_item.rate(rating=item.new_rating)
                     self.log(
-                        f'Updated Plex rating for "{item.title} ({item.year})" '
+                        f'Updated Plex rating for "{item.title} ({item.year})"{discover_suffix} '
                         f'to {item.new_rating} ({star_form:.1f}\u2605)'
                     )
                     if plan.options.mark_watched:
                         try:
-                            item.plex_item.markWatched()
+                            if item.is_discover:
+                                self.account.markPlayed(item.plex_item)
+                            else:
+                                item.plex_item.markWatched()
                             self.log(f'Marked "{item.title} ({item.year})" as watched')
                         except Exception as error:
                             self.log(f"Error marking as watched for {item.title}: {error}")
@@ -461,6 +504,135 @@ class RatingsImportPipeline:
                 failures.append(item.failure_record(reason=f"Rate failed: {error}"))
 
         return ApplyResult(success=True, stats=stats, failures=failures)
+
+    def _discover_query_key(self, parsed: ParsedRow, source: str) -> Optional[Tuple[str, Optional[str]]]:
+        if not parsed.title:
+            return None
+        if source == "Letterboxd":
+            libtype: Optional[str] = "movie"
+        else:
+            expected_types = IMDB_TYPE_TO_PLEX_TYPES.get(parsed.title_type, set())
+            if "movie" in expected_types:
+                libtype = "movie"
+            elif "show" in expected_types:
+                libtype = "show"
+            else:
+                return None
+        return (parsed.title.lower().strip(), libtype)
+
+    def _prefetch_discover(
+        self,
+        validated_rows: Sequence[ValidatedRow],
+        guid_lookup: Dict[str, Tuple[Any, Any]],
+        title_lookup: Dict[Tuple[str, str], Tuple[Any, Any]],
+        source: str,
+    ) -> None:
+        pending: Dict[Tuple[str, Optional[str]], str] = {}
+        for validated in validated_rows:
+            if validated.status:
+                continue
+            parsed = validated.parsed
+            if source == "IMDb":
+                if f"imdb://{parsed.external_id}" in guid_lookup:
+                    continue
+            elif (parsed.title.lower(), parsed.year) in title_lookup:
+                continue
+            key = self._discover_query_key(parsed, source)
+            if key is not None and key not in self._discover_cache and key not in pending:
+                pending[key] = parsed.title
+
+        if not pending:
+            return
+
+        self.log(f"Searching Plex Discover for {len(pending)} unmatched item(s)...")
+
+        def _fetch(item: Tuple[Tuple[str, Optional[str]], str]) -> Tuple[Tuple[str, Optional[str]], Sequence[Any]]:
+            key, title = item
+            _norm_title, libtype = key
+            try:
+                return key, list(self.account.searchDiscover(title, limit=10, libtype=libtype))
+            except Exception as error:
+                self.log(f'Discover search failed for "{title}": {error}')
+                return key, []
+
+        max_workers = min(8, len(pending))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for key, results in executor.map(_fetch, pending.items()):
+                self._discover_cache[key] = results
+
+    def _match_discover(self, parsed: ParsedRow, source: str) -> Optional[Any]:
+        if self.account is None:
+            return None
+        cache_key = self._discover_query_key(parsed, source)
+        if cache_key is None:
+            return None
+
+        if cache_key not in self._discover_cache:
+            _norm_title, libtype = cache_key
+            try:
+                self._discover_cache[cache_key] = list(
+                    self.account.searchDiscover(parsed.title, limit=10, libtype=libtype)
+                )
+            except Exception as error:
+                self.log(f'Discover search failed for "{parsed.title}": {error}')
+                self._discover_cache[cache_key] = []
+        candidates = self._discover_cache[cache_key]
+        if not candidates:
+            return None
+
+        target_imdb_guid = f"imdb://{parsed.external_id}" if source == "IMDb" and parsed.external_id else ""
+        if target_imdb_guid:
+            for candidate in candidates:
+                if getattr(candidate, "guid", None) == target_imdb_guid:
+                    return candidate
+                for guid in getattr(candidate, "guids", []) or []:
+                    if getattr(guid, "id", None) == target_imdb_guid:
+                        return candidate
+
+        target_title = parsed.title.lower().strip()
+        target_year = parsed.year.strip()
+        for candidate in candidates:
+            cand_title = (getattr(candidate, "title", "") or "").lower().strip()
+            cand_year = str(getattr(candidate, "year", "") or "")
+            if cand_title != target_title:
+                continue
+            if target_year and cand_year and cand_year != target_year:
+                continue
+            if target_imdb_guid:
+                cand_imdb_guids = [
+                    getattr(g, "id", "")
+                    for g in (getattr(candidate, "guids", []) or [])
+                    if str(getattr(g, "id", "")).startswith("imdb://")
+                ]
+                if cand_imdb_guids and target_imdb_guid not in cand_imdb_guids:
+                    continue
+            return candidate
+        return None
+
+    @staticmethod
+    def _discover_rating_key(plex_item: Any) -> str:
+        guid = getattr(plex_item, "guid", "") or ""
+        if "/" in guid:
+            key = guid.rsplit("/", 1)[-1].strip()
+            if key:
+                return key
+        rating_key = getattr(plex_item, "ratingKey", None)
+        if rating_key is not None and not (isinstance(rating_key, float) and math.isnan(rating_key)):
+            key = str(rating_key).strip()
+            if key and key.lower() != "nan":
+                return key
+        raise ValueError("Missing Plex Discover ratingKey")
+
+    def _rate_discover_item(self, plex_item: Any, rating: float) -> None:
+        if self.account is None:
+            raise ImportPipelineError("Plex account is required to rate Discover items")
+        rating_key = self._discover_rating_key(plex_item)
+        discover_base = getattr(self.account, "DISCOVER", "https://discover.provider.plex.tv")
+        url = (
+            f"{discover_base}/actions/rate"
+            f"?identifier=tv.plex.provider.discover&key={rating_key}&rating={rating}"
+        )
+        self.account.query(url, method=self.account._session.put)
 
     def _resolve_sections(self, selected_library: str, all_libraries: bool) -> Sequence[Any]:
         try:

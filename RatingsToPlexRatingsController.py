@@ -103,6 +103,7 @@ class RatingsToPlexRatingsController:
     def __init__(self, server=None, log_callback=None):
         self.plex_connection = None
         self.log_callback = log_callback
+        self._discover_cache = {}
         logger.debug("RatingsToPlexRatingsController initialized")
 
     def log_message(self, message, log_filename):
@@ -180,7 +181,11 @@ class RatingsToPlexRatingsController:
         if not self.plex_connection or not self.plex_connection.server:
             raise ImportPipelineError("Not connected to a Plex server")
         options = ImportOptions.from_values(values)
-        pipeline = RatingsImportPipeline(self.plex_connection.server)
+        pipeline = RatingsImportPipeline(
+            self.plex_connection.server,
+            account=getattr(self.plex_connection, "account", None),
+            discover_cache=self._discover_cache,
+        )
         return pipeline.build_plan(
             filepath,
             selected_library,
@@ -203,11 +208,15 @@ class RatingsToPlexRatingsController:
                 self.log_message('DRY RUN ENABLED: No changes will be written to Plex.', log_filename)
             if options.all_libraries:
                 self.log_message('Cross-library mode enabled.', log_filename)
+            if options.include_discover:
+                self.log_message('Plex Discover fallback enabled for media not on server.', log_filename)
 
             self.log_message(f"Planning {options.source} ratings import", log_filename)
             pipeline = RatingsImportPipeline(
                 self.plex_connection.server,
                 log=lambda message: self.log_message(message, log_filename),
+                account=getattr(self.plex_connection, "account", None),
+                discover_cache=self._discover_cache,
             )
             plan = pipeline.build_plan(filepath, selected_library, options)
             result = pipeline.apply(plan)
