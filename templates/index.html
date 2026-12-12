@@ -104,6 +104,7 @@
                             <label><input type="checkbox" id="chk-watched"> Mark watched if rating imported</label>
                             <label><input type="checkbox" id="chk-force-overwrite"> Force reapply ratings (ignore unchanged)</label>
                             <label><input type="checkbox" id="chk-dry-run"> Dry run (preview only)</label>
+                            <label><input type="checkbox" id="chk-include-discover"> Include media not on server (Plex Discover)</label>
                         </div>
 
                         <div class="danger-zone">
@@ -235,6 +236,7 @@
                 markWatched: $chkWatched.checked,
                 forceOverwrite: $('chk-force-overwrite').checked,
                 dryRun: $('chk-dry-run').checked,
+                includeDiscover: $('chk-include-discover').checked,
                 allLibraries: $chkAllLibs.checked
             };
             try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); } catch(e) {}
@@ -262,6 +264,7 @@
                 if (typeof s.markWatched === 'boolean') $chkWatched.checked = s.markWatched;
                 if (typeof s.forceOverwrite === 'boolean') $('chk-force-overwrite').checked = s.forceOverwrite;
                 if (typeof s.dryRun === 'boolean') $('chk-dry-run').checked = s.dryRun;
+                if (typeof s.includeDiscover === 'boolean') $('chk-include-discover').checked = s.includeDiscover;
                 if (typeof s.allLibraries === 'boolean') {
                     $chkAllLibs.checked = s.allLibraries;
                     $librarySelect.disabled = s.allLibraries;
@@ -274,7 +277,7 @@
         $themeSelect.addEventListener('change', onSettingsChange);
         document.querySelectorAll('input[name="source"]').forEach(function(r) { r.addEventListener('change', onSettingsChange); });
         [$('chk-movie'), $('chk-tv-series'), $('chk-tv-mini-series'), $('chk-tv-movie'),
-         $chkWatched, $('chk-force-overwrite'), $('chk-dry-run'), $chkAllLibs
+         $chkWatched, $('chk-force-overwrite'), $('chk-dry-run'), $('chk-include-discover'), $chkAllLibs
         ].forEach(function(el) { if (el) el.addEventListener('change', onSettingsChange); });
 
         loadSettings();
@@ -409,6 +412,7 @@
                     { label: 'Total items', value: stats.total_items || 0, cls: '' },
                     { label: 'Skipped unchanged', value: stats.skipped_unchanged || 0, cls: 'yellow' },
                     { label: 'Not on server', value: stats.not_found || 0, cls: stats.not_found ? 'red' : '' },
+                    { label: 'Discover search failures', value: stats.discover_search_failed || 0, cls: stats.discover_search_failed ? 'red' : '' },
                     { label: 'Invalid rating', value: stats.invalid_rating || 0, cls: stats.invalid_rating ? 'red' : '' },
                     { label: 'Type mismatch', value: stats.type_mismatch || 0, cls: stats.type_mismatch ? 'yellow' : '' },
                     { label: 'Rate failed', value: stats.rate_failed || 0, cls: stats.rate_failed ? 'red' : '' },
@@ -652,7 +656,8 @@
                     tvMiniSeries: $('chk-tv-mini-series').checked,
                     tvMovie: $('chk-tv-movie').checked,
                     forceOverwrite: $('chk-force-overwrite').checked,
-                    markWatched: $chkWatched.checked
+                    markWatched: $chkWatched.checked,
+                    includeDiscover: $('chk-include-discover').checked
                 })
             })
             .then(function(r) { return r.json(); })
@@ -758,6 +763,7 @@
                     'will_update': 'Will Update',
                     'unchanged': 'Unchanged',
                     'not_found': 'Not on Server',
+                    'discover_search_failed': 'Discover Search Failed',
                     'type_mismatch': 'Type Mismatch',
                     'invalid_rating': 'Invalid Rating',
                     'missing_fields': 'Missing Fields',
@@ -830,6 +836,9 @@
         $('chk-force-overwrite').addEventListener('change', function() {
             if (canLoadPreview()) loadPreview();
         });
+        $('chk-include-discover').addEventListener('change', function() {
+            if (canLoadPreview()) loadPreview();
+        });
 
         // ---- Update button state ----
         function updateActionButton() {
@@ -844,7 +853,7 @@
             var controls = [
                 $btnLogin, $btnUpdate, $btnClearRatings, $serverSelect, $csvFile,
                 $('chk-movie'), $('chk-tv-series'), $('chk-tv-mini-series'), $('chk-tv-movie'),
-                $chkWatched, $('chk-force-overwrite'), $('chk-dry-run'), $chkAllLibs
+                $chkWatched, $('chk-force-overwrite'), $('chk-dry-run'), $('chk-include-discover'), $chkAllLibs
             ];
             document.querySelectorAll('input[name="source"]').forEach(function(r) { r.disabled = !enabled; });
             controls.forEach(function(el) { if (el) el.disabled = !enabled; });
@@ -889,6 +898,7 @@
                     markWatched: $chkWatched.checked,
                     forceOverwrite: $('chk-force-overwrite').checked,
                     dryRun: $('chk-dry-run').checked,
+                    includeDiscover: $('chk-include-discover').checked,
                     expectedTotal: expectedTotal || undefined
                 })
             })

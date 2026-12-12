@@ -9,6 +9,8 @@ import secrets
 import ssl
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
@@ -209,6 +211,7 @@ _STAT_PATTERNS = [
     ("missing_fields", "Missing required fields:"),
     ("invalid_rating", "Invalid rating value:"),
     ("not_found", "Not found in Plex:"),
+    ("discover_search_failed", "Discover search failures:"),
     ("type_mismatch", "Type mismatch:"),
     ("rate_failed", "Rate failed errors:"),
     ("exported_failures", "Exported failures:"),
@@ -541,6 +544,7 @@ def api_update_ratings():
         "-FORCEOVERWRITE-": data.get("forceOverwrite", False),
         "-DRYRUN-": data.get("dryRun", False),
         "-ALLLIBS-": all_libs,
+        "-DISCOVER-": bool(data.get("includeDiscover", False)),
     }
 
     # Reset progress tracking — use expected count of items that will actually
@@ -796,6 +800,7 @@ def api_preview_items():
         "-FORCEOVERWRITE-": data.get("forceOverwrite", False),
         "-DRYRUN-": True,
         "-ALLLIBS-": all_libs,
+        "-DISCOVER-": bool(data.get("includeDiscover", False)),
     }
 
     try:
@@ -817,6 +822,11 @@ def api_preview_items():
     })
 
 
+class _DiscoverImageRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 @app.route("/api/plex-image")
 def api_plex_image():
     """Proxy a Plex poster image to avoid exposing auth tokens."""
@@ -827,19 +837,46 @@ def api_plex_image():
     if not ctrl.plex_connection or not ctrl.plex_connection.server:
         return "Not connected", 400
     server = ctrl.plex_connection.server
-    url = server.url(thumb, includeToken=True)
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
     try:
-        req = urllib.request.Request(url)
-        resp = urllib.request.urlopen(req, context=ctx, timeout=10)
-        img_data = resp.read()
-        ct = resp.headers.get("Content-Type", "image/jpeg")
+        parsed = urllib.parse.urlsplit(thumb)
+        is_discover = bool(parsed.scheme or parsed.netloc)
+        if is_discover:
+            hostname = parsed.hostname or ""
+            if (
+                parsed.scheme != "https"
+                or not (hostname == "plex.tv" or hostname.endswith(".plex.tv"))
+                or parsed.port not in (None, 443)
+                or parsed.username is not None
+            ):
+                return "Unsupported image host", 400
+        elif not thumb.startswith("/") or thumb.startswith("//"):
+            return "Invalid Plex image path", 400
+    except ValueError:
+        return "Invalid Plex image URL", 400
+
+    ctx = ssl.create_default_context()
+    try:
+        if is_discover:
+            opener = urllib.request.build_opener(
+                _DiscoverImageRedirectHandler(), urllib.request.HTTPSHandler(context=ctx)
+            )
+            response = opener.open(thumb, timeout=10)
+        else:
+            url = server.url(thumb, includeToken=True)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            response = urllib.request.urlopen(urllib.request.Request(url), context=ctx, timeout=10)
+        with response:
+            ct = response.headers.get_content_type()
+            if is_discover and ct not in {"image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"}:
+                return "Unsupported image type", 502
+            if not is_discover and "Content-Type" not in response.headers:
+                ct = "image/jpeg"
+            img_data = response.read()
         return Response(img_data, mimetype=ct,
                         headers={"Cache-Control": "public, max-age=86400"})
-    except Exception as e:
-        return f"Image fetch failed: {e}", 500
+    except (urllib.error.URLError, OSError, ValueError):
+        return "Plex image fetch failed", 502
 
 
 @app.route("/api/log-stream")

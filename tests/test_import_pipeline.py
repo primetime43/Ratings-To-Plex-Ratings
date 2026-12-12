@@ -1,7 +1,10 @@
 import os
+import ssl
 import tempfile
 import unittest
 from datetime import datetime
+from email.message import Message
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -348,6 +351,207 @@ class ImportPipelineTests(unittest.TestCase):
         }
         self.assertEqual(planned_titles, written_titles)
         self.assertEqual(planned_titles, {"Update"})
+
+    def test_discover_fallback_matches_and_rates_imdb_items_not_on_server(self):
+        local_item = FakeItem("imdb://tt1", "Local Movie", 2020, user_rating=5)
+        local_item.ratingKey = 123
+        discover_item = FakeItem(
+            "plex://movie/5d776825880197001ec9038e",
+            "Remote Movie",
+            2021,
+            media_type="movie",
+            user_rating=None,
+            thumb="https://metadata-static.plex.tv/poster.jpg",
+        )
+        discover_item.ratingKey = float("nan")
+        discover_item.guids = [SimpleNamespace(id="imdb://tt2")]
+
+        search_calls = []
+        query_calls = []
+        played_calls = []
+        fake_put = object()
+        account = SimpleNamespace(
+            DISCOVER="https://discover.provider.plex.tv",
+            _session=SimpleNamespace(put=fake_put),
+            searchDiscover=lambda query, limit=10, libtype=None: (
+                search_calls.append((query, limit, libtype)) or [discover_item]
+            ),
+            query=lambda url, method=None: query_calls.append((url, method)),
+            markPlayed=lambda item: played_calls.append(item),
+        )
+
+        section = FakeSection("Movies", "movie", [local_item])
+        filepath = self._write_csv(
+            "imdb_discover.csv",
+            "Const,Title,Title Type,Your Rating,Year,Date Rated\n"
+            "tt1,Local Movie,Movie,8,2020,2024-07-20\n"
+            "tt2,Remote Movie,Movie,9,2021,2024-07-21\n",
+        )
+        options = ImportOptions(
+            source="IMDb",
+            selected_media_types=frozenset({"Movie"}),
+            mark_watched=True,
+            include_discover=True,
+        )
+        server = self._server(section)
+        server.query = Mock()
+        server._session = SimpleNamespace(put=Mock())
+        pipeline = RatingsImportPipeline(server, account=account)
+        plan = pipeline.build_plan(filepath, "Movies", options)
+
+        self.assertEqual([item.status for item in plan.items], ["will_update", "will_update"])
+        self.assertEqual([item.is_discover for item in plan.items], [False, True])
+        self.assertEqual(search_calls, [("Remote Movie", 10, "movie")])
+
+        result = pipeline.apply(plan)
+        self.assertTrue(result.success)
+        self.assertEqual(result.stats["updated"], 2)
+        self.assertEqual(result.stats["not_found"], 0)
+        self.assertEqual(local_item.rate_calls, [])
+        server.query.assert_called_once()
+        local_query = urlsplit(server.query.call_args.args[0])
+        self.assertEqual(local_query.path, "/:/rate")
+        self.assertEqual(parse_qs(local_query.query)["ratedAt"], [str(int(datetime(2024, 7, 20).timestamp()))])
+        self.assertEqual(local_item.watched_calls, 1)
+        self.assertEqual(
+            query_calls,
+            [(
+                "https://discover.provider.plex.tv/actions/rate"
+                "?identifier=tv.plex.provider.discover&key=5d776825880197001ec9038e&rating=9.0",
+                fake_put,
+            )],
+        )
+        self.assertEqual(played_calls, [discover_item])
+
+    def test_discover_disabled_by_default_leaves_unmatched_items_not_found(self):
+        search_calls = []
+        account = SimpleNamespace(
+            searchDiscover=lambda *args, **kwargs: search_calls.append((args, kwargs)) or [],
+        )
+        section = FakeSection("Movies", "movie", [])
+        filepath = self._write_csv(
+            "imdb_no_discover.csv",
+            "Const,Title,Title Type,Your Rating,Year\n"
+            "tt2,Remote Movie,Movie,9,2021\n",
+        )
+        pipeline = RatingsImportPipeline(self._server(section), account=account)
+        plan = pipeline.build_plan(filepath, "Movies", self._options())
+
+        self.assertEqual([item.status for item in plan.items], ["not_found"])
+        self.assertEqual(search_calls, [])
+
+    def test_discover_letterboxd_match_and_dry_run_makes_no_writes(self):
+        discover_item = FakeItem(
+            "plex://movie/abc123",
+            "Past Lives",
+            2023,
+            media_type="movie",
+        )
+        discover_item.ratingKey = "abc123"
+        query_calls = []
+        played_calls = []
+        account = SimpleNamespace(
+            DISCOVER="https://discover.provider.plex.tv",
+            _session=SimpleNamespace(put=object()),
+            searchDiscover=lambda query, limit=10, libtype=None: [discover_item],
+            query=lambda url, method=None: query_calls.append((url, method)),
+            markPlayed=lambda item: played_calls.append(item),
+        )
+        section = FakeSection("Movies", "movie", [])
+        filepath = self._write_csv(
+            "letterboxd_discover.csv",
+            "Name,Year,Rating\n"
+            "Past Lives,2023,4.5\n",
+        )
+        options = ImportOptions(
+            source="Letterboxd",
+            selected_media_types=frozenset(),
+            dry_run=True,
+            mark_watched=True,
+            include_discover=True,
+        )
+        pipeline = RatingsImportPipeline(self._server(section), account=account)
+        plan = pipeline.build_plan(filepath, "Movies", options)
+
+        self.assertEqual([item.status for item in plan.items], ["will_update"])
+        self.assertTrue(plan.items[0].is_discover)
+        self.assertEqual(plan.items[0].new_rating, 9.0)
+
+        result = pipeline.apply(plan)
+        self.assertEqual(result.stats["updated"], 1)
+        self.assertEqual(query_calls, [])
+        self.assertEqual(played_calls, [])
+
+    def test_discover_rejects_conflicting_imdb_guids_and_retries_search_errors(self):
+        wrong_primary = FakeItem("imdb://tt9998", "Same Title", 2020)
+        wrong_alternate = FakeItem("plex://movie/wrong", "Same Title", 2020)
+        wrong_alternate.guids = [SimpleNamespace(id="imdb://tt9999")]
+        recovered_item = FakeItem("plex://movie/recovered", "Error Title", 2021)
+        error_title_attempts = 0
+
+        def _search(query, limit=10, libtype=None):
+            nonlocal error_title_attempts
+            if query == "Error Title":
+                error_title_attempts += 1
+                if error_title_attempts == 1:
+                    raise TimeoutError("discover unavailable")
+                return [recovered_item]
+            return [wrong_primary, wrong_alternate]
+
+        account = SimpleNamespace(searchDiscover=_search)
+        section = FakeSection("Movies", "movie", [])
+        filepath = self._write_csv(
+            "imdb_edge.csv",
+            "Const,Title,Title Type,Your Rating,Year\n"
+            "tt1234,Same Title,Movie,8,2020\n"
+            "tt5678,Error Title,Movie,7,2021\n",
+        )
+        options = ImportOptions(
+            source="IMDb",
+            selected_media_types=frozenset({"Movie"}),
+            include_discover=True,
+        )
+        pipeline = RatingsImportPipeline(self._server(section), account=account)
+        plan = pipeline.build_plan(filepath, "Movies", options)
+
+        self.assertEqual([item.status for item in plan.items], ["not_found", "discover_search_failed"])
+        result = pipeline.apply(plan)
+        self.assertEqual(result.stats["discover_search_failed"], 1)
+        self.assertIn("Retry the import", result.failures[1]["Reason"])
+
+        retry_plan = pipeline.build_plan(filepath, "Movies", options)
+        self.assertEqual([item.status for item in retry_plan.items], ["not_found", "will_update"])
+        self.assertEqual(error_title_attempts, 2)
+
+    def test_plex_image_proxy_validates_discover_posters(self):
+        controller = RatingsToPlexRatingsController()
+        server = SimpleNamespace(url=Mock())
+        controller.plex_connection = SimpleNamespace(server=server)
+        with (
+            patch.object(web, "controller", controller),
+            patch.dict(web.app.config, TESTING=True, REQUIRE_AUTH=False),
+            patch.object(web.urllib.request, "build_opener") as build_opener,
+        ):
+            client = web.app.test_client()
+            invalid = client.get("/api/plex-image", query_string={"thumb": "https://example.com/poster.jpg"})
+            self.assertEqual(invalid.status_code, 400)
+            build_opener.assert_not_called()
+
+            poster_url = "https://metadata-static.plex.tv/poster.jpg"
+            upstream = BytesIO(b"poster bytes")
+            upstream.headers = Message()
+            upstream.headers["Content-Type"] = "image/jpeg"
+            build_opener.return_value.open.return_value = upstream
+            poster = client.get("/api/plex-image", query_string={"thumb": poster_url})
+
+            self.assertEqual(poster.status_code, 200)
+            self.assertEqual(poster.data, b"poster bytes")
+            redirect_handler, https_handler = build_opener.call_args.args
+            self.assertIsNone(redirect_handler.redirect_request(None, None, 302, "Found", {}, poster_url))
+            self.assertTrue(https_handler._context.check_hostname)
+            self.assertEqual(https_handler._context.verify_mode, ssl.CERT_REQUIRED)
+            build_opener.return_value.open.assert_called_once_with(poster_url, timeout=10)
+            server.url.assert_not_called()
 
 
 if __name__ == "__main__":
