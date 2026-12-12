@@ -1,8 +1,10 @@
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import RatingsToPlexRatingsWeb as web
 from RatingsImportPipeline import (
@@ -189,10 +191,13 @@ class ImportPipelineTests(unittest.TestCase):
         section = FakeSection("Movies", "movie", [item])
         filepath = self._write_csv(
             "force.csv",
-            "Const,Title,Title Type,Your Rating,Year\n"
-            "tt1,Same,Movie,8,2001\n",
+            "Const,Title,Title Type,Your Rating,Year,Date Rated\n"
+            "tt1,Same,Movie,8,2001,2024-07-20\n",
         )
-        pipeline = RatingsImportPipeline(self._server(section))
+        server = self._server(section)
+        server.query = Mock()
+        messages = []
+        pipeline = RatingsImportPipeline(server, log=messages.append)
 
         plan = pipeline.build_plan(
             filepath,
@@ -206,6 +211,43 @@ class ImportPipelineTests(unittest.TestCase):
         self.assertTrue(result.stats["dry_run"])
         self.assertEqual(item.rate_calls, [])
         self.assertEqual(item.watched_calls, 0)
+        server.query.assert_not_called()
+        self.assertIn("with rating date 2024-07-20", messages[0])
+
+    def test_import_sends_exported_date_when_reapplying_same_rating(self):
+        item = FakeItem("imdb://tt1", "Same", 2001, user_rating=8)
+        item.ratingKey = 123
+        server = self._server(FakeSection("Movies", "movie", [item]))
+        server.query = Mock()
+        server._session = SimpleNamespace(put=Mock())
+        pipeline = RatingsImportPipeline(server)
+        exports = {
+            "IMDb": "Const,Title,Title Type,Your Rating,Year,Date Rated\n"
+                    "tt1,Same,Movie,8,2001,2024-07-20\n",
+            "Letterboxd": "Name,Year,Rating,Date\nSame,2001,4,2024-07-20\n",
+        }
+
+        for source, contents in exports.items():
+            with self.subTest(source=source):
+                filepath = self._write_csv("dated.csv", contents)
+                server.query.reset_mock()
+                plan = pipeline.build_plan(filepath, "Movies", self._options(source=source, force=True))
+
+                result = pipeline.apply(plan)
+
+                self.assertEqual(result.stats["updated"], 1)
+                server.query.assert_called_once()
+                args, kwargs = server.query.call_args
+                self.assertIs(kwargs["method"], server._session.put)
+                url = urlsplit(args[0])
+                self.assertEqual(url.path, "/:/rate")
+                self.assertEqual(parse_qs(url.query), {
+                    "key": ["123"],
+                    "identifier": ["com.plexapp.plugins.library"],
+                    "rating": ["8.0"],
+                    "ratedAt": [str(int(datetime(2024, 7, 20).timestamp()))],
+                })
+                self.assertEqual(item.rate_calls, [])
 
     def test_preview_limit_does_not_change_total_csv_row_count(self):
         items = [FakeItem(f"imdb://tt{i}", f"Movie {i}", 2000 + i) for i in range(3)]

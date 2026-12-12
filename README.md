@@ -64,6 +64,8 @@ Here's a brief rundown of the steps:
 - IMDb ratings are already 1–10, so they are applied directly with no conversion.
 - Letterboxd ratings are 0.5–5; the tool multiplies by 2 to map them onto Plex's 1–10 scale (e.g. 4.0 → 8, 3.5 → 7).
 - Unchanged ratings are skipped to avoid unnecessary Plex API writes (unless *Force overwrite ratings* is enabled).
+- The importer uses IMDb's `Date Rated` or Letterboxd's `Date` for the Plex rating date. A date such as `2024-07-20` is sent as midnight in the app's local time zone. If the date is missing or invalid, Plex uses the import time. Invalid dates are flagged in the activity log.
+- To restore dates on ratings you already imported, use the original CSV and enable *Force overwrite ratings*. This reapplies both the rating value and its date from the CSV.
 
 ### Star ↔ 1–10 Mapping
 | Plex UI Stars | Stored Value |

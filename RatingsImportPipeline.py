@@ -1,7 +1,9 @@
 import csv
 import math
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from urllib.parse import urlencode
 
 
 IMDB_TYPE_TO_PLEX_TYPES = {
@@ -68,6 +70,7 @@ class ParsedRow:
     rating_text: str
     title_type: str = ""
     external_id: str = ""
+    rated_date_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -200,6 +203,7 @@ class RatingsImportPipeline:
                         rating_text=(raw_row.get("Your Rating") or "").strip(),
                         title_type=title_type,
                         external_id=(raw_row.get("Const") or "").strip(),
+                        rated_date_text=(raw_row.get("Date Rated") or "").strip(),
                     )
                 elif options.source == "Letterboxd":
                     parsed_row = ParsedRow(
@@ -208,6 +212,7 @@ class RatingsImportPipeline:
                         title=(raw_row.get("Name") or "").strip(),
                         year=(raw_row.get("Year") or "").strip(),
                         rating_text=(raw_row.get("Rating") or "").strip(),
+                        rated_date_text=(raw_row.get("Date") or "").strip(),
                     )
                 else:
                     raise ImportPipelineError(f"Unsupported ratings source: {options.source}")
@@ -435,19 +440,40 @@ class RatingsImportPipeline:
 
             try:
                 star_form = item.new_rating / 2.0
+                rated_at = None
+                date_note = ""
+                if item.parsed.rated_date_text:
+                    try:
+                        rated_date = date.fromisoformat(item.parsed.rated_date_text)
+                        if rated_date > date.today():
+                            raise ValueError("rating date is in the future")
+                        local_midnight = datetime.combine(rated_date, time.min).astimezone()
+                        rated_at = int(local_midnight.timestamp())
+                        date_note = f" with rating date {rated_date.isoformat()}"
+                    except (ValueError, OverflowError, OSError):
+                        date_note = " using Plex's current date (invalid CSV rating date)"
                 if plan.options.dry_run:
                     message = (
                         f'[DRY RUN] Would update "{item.title} ({item.year})" '
-                        f'to {item.new_rating} ({star_form:.1f}\u2605)'
+                        f'to {item.new_rating} ({star_form:.1f}\u2605){date_note}'
                     )
                     if plan.options.mark_watched:
                         message += " and mark watched"
                     self.log(message)
                 else:
-                    item.plex_item.rate(rating=item.new_rating)
+                    if rated_at is None:
+                        item.plex_item.rate(rating=item.new_rating)
+                    else:
+                        params = urlencode({
+                            "key": item.plex_item.ratingKey,
+                            "identifier": "com.plexapp.plugins.library",
+                            "rating": item.new_rating,
+                            "ratedAt": rated_at,
+                        })
+                        self.server.query(f"/:/rate?{params}", method=self.server._session.put)
                     self.log(
                         f'Updated Plex rating for "{item.title} ({item.year})" '
-                        f'to {item.new_rating} ({star_form:.1f}\u2605)'
+                        f'to {item.new_rating} ({star_form:.1f}\u2605){date_note}'
                     )
                     if plan.options.mark_watched:
                         try:
