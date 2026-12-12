@@ -1,8 +1,10 @@
-from concurrent.futures import ThreadPoolExecutor
 import csv
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
+from urllib.parse import urlencode
 
 
 IMDB_TYPE_TO_PLEX_TYPES = {
@@ -71,6 +73,7 @@ class ParsedRow:
     rating_text: str
     title_type: str = ""
     external_id: str = ""
+    rated_date_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -182,14 +185,10 @@ class RatingsImportPipeline:
         server: Any,
         log: Optional[Callable[[str], None]] = None,
         account: Any = None,
-        discover_cache: Optional[Dict[Tuple[str, Optional[str]], Sequence[Any]]] = None,
     ):
         self.server = server
         self.log = log or (lambda _message: None)
         self.account = account
-        self._discover_cache: Dict[Tuple[str, Optional[str]], Sequence[Any]] = (
-            discover_cache if discover_cache is not None else {}
-        )
 
     def parse(
         self,
@@ -216,6 +215,7 @@ class RatingsImportPipeline:
                         rating_text=(raw_row.get("Your Rating") or "").strip(),
                         title_type=title_type,
                         external_id=(raw_row.get("Const") or "").strip(),
+                        rated_date_text=(raw_row.get("Date Rated") or "").strip(),
                     )
                 elif options.source == "Letterboxd":
                     parsed_row = ParsedRow(
@@ -224,6 +224,7 @@ class RatingsImportPipeline:
                         title=(raw_row.get("Name") or "").strip(),
                         year=(raw_row.get("Year") or "").strip(),
                         rating_text=(raw_row.get("Rating") or "").strip(),
+                        rated_date_text=(raw_row.get("Date") or "").strip(),
                     )
                 else:
                     raise ImportPipelineError(f"Unsupported ratings source: {options.source}")
@@ -312,8 +313,11 @@ class RatingsImportPipeline:
                     year = str(getattr(item, "year", "") or "")
                     title_lookup.setdefault((title, year), (item, section))
 
-        if include_discover and self.account is not None:
-            self._prefetch_discover(validated_rows, guid_lookup, title_lookup, source)
+        discover_results = {}
+        if include_discover:
+            if self.account is None:
+                raise ImportPipelineError("A Plex account is required to search Discover")
+            discover_results = self._prefetch_discover(validated_rows, guid_lookup, title_lookup, source)
 
         matched_rows: List[MatchedRow] = []
         for validated in validated_rows:
@@ -331,8 +335,17 @@ class RatingsImportPipeline:
             else:
                 match = title_lookup.get((parsed.title.lower(), parsed.year))
             if not match:
-                if include_discover and self.account is not None:
-                    discover_item = self._match_discover(parsed, source)
+                if include_discover:
+                    query_key = self._discover_query_key(parsed, source)
+                    candidates = discover_results.get(query_key, ())
+                    if candidates is None:
+                        matched_rows.append(MatchedRow(
+                            validated=validated,
+                            status="discover_search_failed",
+                            reason="Plex Discover search failed. Retry the import to search again.",
+                        ))
+                        continue
+                    discover_item = self._match_discover(parsed, candidates)
                     if discover_item is not None:
                         matched_rows.append(MatchedRow(
                             validated=validated,
@@ -443,6 +456,7 @@ class RatingsImportPipeline:
             "missing_fields": 0,
             "invalid_rating": 0,
             "not_found": 0,
+            "discover_search_failed": 0,
             "type_mismatch": 0,
             "rate_failed": 0,
             "dry_run": plan.options.dry_run,
@@ -472,10 +486,24 @@ class RatingsImportPipeline:
             try:
                 star_form = item.new_rating / 2.0
                 discover_suffix = " (Discover)" if item.is_discover else ""
+                rated_at = None
+                date_note = ""
+                if item.is_discover and item.parsed.rated_date_text:
+                    date_note = " using the Discover import time"
+                elif item.parsed.rated_date_text:
+                    try:
+                        rated_date = date.fromisoformat(item.parsed.rated_date_text)
+                        if rated_date > date.today():
+                            raise ValueError("rating date is in the future")
+                        local_midnight = datetime.combine(rated_date, time.min).astimezone()
+                        rated_at = int(local_midnight.timestamp())
+                        date_note = f" with rating date {rated_date.isoformat()}"
+                    except (ValueError, OverflowError, OSError):
+                        date_note = " using Plex's current date (invalid CSV rating date)"
                 if plan.options.dry_run:
                     message = (
                         f'[DRY RUN] Would update "{item.title} ({item.year})"{discover_suffix} '
-                        f'to {item.new_rating} ({star_form:.1f}\u2605)'
+                        f'to {item.new_rating} ({star_form:.1f}\u2605){date_note}'
                     )
                     if plan.options.mark_watched:
                         message += " and mark watched"
@@ -483,11 +511,19 @@ class RatingsImportPipeline:
                 else:
                     if item.is_discover:
                         self._rate_discover_item(item.plex_item, item.new_rating)
-                    else:
+                    elif rated_at is None:
                         item.plex_item.rate(rating=item.new_rating)
+                    else:
+                        params = urlencode({
+                            "key": item.plex_item.ratingKey,
+                            "identifier": "com.plexapp.plugins.library",
+                            "rating": item.new_rating,
+                            "ratedAt": rated_at,
+                        })
+                        self.server.query(f"/:/rate?{params}", method=self.server._session.put)
                     self.log(
                         f'Updated Plex rating for "{item.title} ({item.year})"{discover_suffix} '
-                        f'to {item.new_rating} ({star_form:.1f}\u2605)'
+                        f'to {item.new_rating} ({star_form:.1f}\u2605){date_note}'
                     )
                     if plan.options.mark_watched:
                         try:
@@ -505,11 +541,11 @@ class RatingsImportPipeline:
 
         return ApplyResult(success=True, stats=stats, failures=failures)
 
-    def _discover_query_key(self, parsed: ParsedRow, source: str) -> Optional[Tuple[str, Optional[str]]]:
+    def _discover_query_key(self, parsed: ParsedRow, source: str) -> Optional[Tuple[str, str]]:
         if not parsed.title:
             return None
         if source == "Letterboxd":
-            libtype: Optional[str] = "movie"
+            libtype = "movie"
         else:
             expected_types = IMDB_TYPE_TO_PLEX_TYPES.get(parsed.title_type, set())
             if "movie" in expected_types:
@@ -526,8 +562,8 @@ class RatingsImportPipeline:
         guid_lookup: Dict[str, Tuple[Any, Any]],
         title_lookup: Dict[Tuple[str, str], Tuple[Any, Any]],
         source: str,
-    ) -> None:
-        pending: Dict[Tuple[str, Optional[str]], str] = {}
+    ) -> Dict[Tuple[str, str], Optional[Sequence[Any]]]:
+        pending: Dict[Tuple[str, str], str] = {}
         for validated in validated_rows:
             if validated.status:
                 continue
@@ -538,76 +574,53 @@ class RatingsImportPipeline:
             elif (parsed.title.lower(), parsed.year) in title_lookup:
                 continue
             key = self._discover_query_key(parsed, source)
-            if key is not None and key not in self._discover_cache and key not in pending:
-                pending[key] = parsed.title
+            if key is not None:
+                pending.setdefault(key, parsed.title)
 
         if not pending:
-            return
+            return {}
 
         self.log(f"Searching Plex Discover for {len(pending)} unmatched item(s)...")
 
-        def _fetch(item: Tuple[Tuple[str, Optional[str]], str]) -> Tuple[Tuple[str, Optional[str]], Sequence[Any]]:
+        def _fetch(item: Tuple[Tuple[str, str], str]) -> Tuple[Tuple[str, str], Optional[Sequence[Any]]]:
             key, title = item
             _norm_title, libtype = key
             try:
                 return key, list(self.account.searchDiscover(title, limit=10, libtype=libtype))
             except Exception as error:
                 self.log(f'Discover search failed for "{title}": {error}')
-                return key, []
+                return key, None
 
         max_workers = min(8, len(pending))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            for key, results in executor.map(_fetch, pending.items()):
-                self._discover_cache[key] = results
+            return dict(executor.map(_fetch, pending.items()))
 
-    def _match_discover(self, parsed: ParsedRow, source: str) -> Optional[Any]:
-        if self.account is None:
-            return None
-        cache_key = self._discover_query_key(parsed, source)
-        if cache_key is None:
-            return None
-
-        if cache_key not in self._discover_cache:
-            _norm_title, libtype = cache_key
-            try:
-                self._discover_cache[cache_key] = list(
-                    self.account.searchDiscover(parsed.title, limit=10, libtype=libtype)
-                )
-            except Exception as error:
-                self.log(f'Discover search failed for "{parsed.title}": {error}')
-                self._discover_cache[cache_key] = []
-        candidates = self._discover_cache[cache_key]
-        if not candidates:
-            return None
-
-        target_imdb_guid = f"imdb://{parsed.external_id}" if source == "IMDb" and parsed.external_id else ""
-        if target_imdb_guid:
-            for candidate in candidates:
-                if getattr(candidate, "guid", None) == target_imdb_guid:
-                    return candidate
-                for guid in getattr(candidate, "guids", []) or []:
-                    if getattr(guid, "id", None) == target_imdb_guid:
-                        return candidate
-
+    @staticmethod
+    def _match_discover(parsed: ParsedRow, candidates: Sequence[Any]) -> Optional[Any]:
+        target_imdb_guid = f"imdb://{parsed.external_id}" if parsed.source == "IMDb" else ""
         target_title = parsed.title.lower().strip()
         target_year = parsed.year.strip()
+        title_matches = []
         for candidate in candidates:
+            if target_imdb_guid:
+                primary_guid = getattr(candidate, "guid", None) or ""
+                if primary_guid == target_imdb_guid:
+                    return candidate
+                if primary_guid.startswith("imdb://"):
+                    continue
+                imdb_guids = {
+                    guid.id for guid in (getattr(candidate, "guids", []) or [])
+                    if (getattr(guid, "id", None) or "").startswith("imdb://")
+                }
+                if target_imdb_guid in imdb_guids:
+                    return candidate
+                if imdb_guids:
+                    continue
             cand_title = (getattr(candidate, "title", "") or "").lower().strip()
             cand_year = str(getattr(candidate, "year", "") or "")
-            if cand_title != target_title:
-                continue
-            if target_year and cand_year and cand_year != target_year:
-                continue
-            if target_imdb_guid:
-                cand_imdb_guids = [
-                    getattr(g, "id", "")
-                    for g in (getattr(candidate, "guids", []) or [])
-                    if str(getattr(g, "id", "")).startswith("imdb://")
-                ]
-                if cand_imdb_guids and target_imdb_guid not in cand_imdb_guids:
-                    continue
-            return candidate
-        return None
+            if cand_title == target_title and target_year and cand_year == target_year:
+                title_matches.append(candidate)
+        return title_matches[0] if len(title_matches) == 1 else None
 
     @staticmethod
     def _discover_rating_key(plex_item: Any) -> str:

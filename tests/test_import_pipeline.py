@@ -1,8 +1,13 @@
 import os
+import ssl
 import tempfile
 import unittest
+from datetime import datetime
+from email.message import Message
+from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import RatingsToPlexRatingsWeb as web
 from RatingsImportPipeline import (
@@ -189,10 +194,13 @@ class ImportPipelineTests(unittest.TestCase):
         section = FakeSection("Movies", "movie", [item])
         filepath = self._write_csv(
             "force.csv",
-            "Const,Title,Title Type,Your Rating,Year\n"
-            "tt1,Same,Movie,8,2001\n",
+            "Const,Title,Title Type,Your Rating,Year,Date Rated\n"
+            "tt1,Same,Movie,8,2001,2024-07-20\n",
         )
-        pipeline = RatingsImportPipeline(self._server(section))
+        server = self._server(section)
+        server.query = Mock()
+        messages = []
+        pipeline = RatingsImportPipeline(server, log=messages.append)
 
         plan = pipeline.build_plan(
             filepath,
@@ -206,6 +214,43 @@ class ImportPipelineTests(unittest.TestCase):
         self.assertTrue(result.stats["dry_run"])
         self.assertEqual(item.rate_calls, [])
         self.assertEqual(item.watched_calls, 0)
+        server.query.assert_not_called()
+        self.assertIn("with rating date 2024-07-20", messages[0])
+
+    def test_import_sends_exported_date_when_reapplying_same_rating(self):
+        item = FakeItem("imdb://tt1", "Same", 2001, user_rating=8)
+        item.ratingKey = 123
+        server = self._server(FakeSection("Movies", "movie", [item]))
+        server.query = Mock()
+        server._session = SimpleNamespace(put=Mock())
+        pipeline = RatingsImportPipeline(server)
+        exports = {
+            "IMDb": "Const,Title,Title Type,Your Rating,Year,Date Rated\n"
+                    "tt1,Same,Movie,8,2001,2024-07-20\n",
+            "Letterboxd": "Name,Year,Rating,Date\nSame,2001,4,2024-07-20\n",
+        }
+
+        for source, contents in exports.items():
+            with self.subTest(source=source):
+                filepath = self._write_csv("dated.csv", contents)
+                server.query.reset_mock()
+                plan = pipeline.build_plan(filepath, "Movies", self._options(source=source, force=True))
+
+                result = pipeline.apply(plan)
+
+                self.assertEqual(result.stats["updated"], 1)
+                server.query.assert_called_once()
+                args, kwargs = server.query.call_args
+                self.assertIs(kwargs["method"], server._session.put)
+                url = urlsplit(args[0])
+                self.assertEqual(url.path, "/:/rate")
+                self.assertEqual(parse_qs(url.query), {
+                    "key": ["123"],
+                    "identifier": ["com.plexapp.plugins.library"],
+                    "rating": ["8.0"],
+                    "ratedAt": [str(int(datetime(2024, 7, 20).timestamp()))],
+                })
+                self.assertEqual(item.rate_calls, [])
 
     def test_preview_limit_does_not_change_total_csv_row_count(self):
         items = [FakeItem(f"imdb://tt{i}", f"Movie {i}", 2000 + i) for i in range(3)]
@@ -309,6 +354,7 @@ class ImportPipelineTests(unittest.TestCase):
 
     def test_discover_fallback_matches_and_rates_imdb_items_not_on_server(self):
         local_item = FakeItem("imdb://tt1", "Local Movie", 2020, user_rating=5)
+        local_item.ratingKey = 123
         discover_item = FakeItem(
             "plex://movie/5d776825880197001ec9038e",
             "Remote Movie",
@@ -337,9 +383,9 @@ class ImportPipelineTests(unittest.TestCase):
         section = FakeSection("Movies", "movie", [local_item])
         filepath = self._write_csv(
             "imdb_discover.csv",
-            "Const,Title,Title Type,Your Rating,Year\n"
-            "tt1,Local Movie,Movie,8,2020\n"
-            "tt2,Remote Movie,Movie,9,2021\n",
+            "Const,Title,Title Type,Your Rating,Year,Date Rated\n"
+            "tt1,Local Movie,Movie,8,2020,2024-07-20\n"
+            "tt2,Remote Movie,Movie,9,2021,2024-07-21\n",
         )
         options = ImportOptions(
             source="IMDb",
@@ -347,7 +393,10 @@ class ImportPipelineTests(unittest.TestCase):
             mark_watched=True,
             include_discover=True,
         )
-        pipeline = RatingsImportPipeline(self._server(section), account=account)
+        server = self._server(section)
+        server.query = Mock()
+        server._session = SimpleNamespace(put=Mock())
+        pipeline = RatingsImportPipeline(server, account=account)
         plan = pipeline.build_plan(filepath, "Movies", options)
 
         self.assertEqual([item.status for item in plan.items], ["will_update", "will_update"])
@@ -358,7 +407,11 @@ class ImportPipelineTests(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertEqual(result.stats["updated"], 2)
         self.assertEqual(result.stats["not_found"], 0)
-        self.assertEqual(local_item.rate_calls, [8.0])
+        self.assertEqual(local_item.rate_calls, [])
+        server.query.assert_called_once()
+        local_query = urlsplit(server.query.call_args.args[0])
+        self.assertEqual(local_query.path, "/:/rate")
+        self.assertEqual(parse_qs(local_query.query)["ratedAt"], [str(int(datetime(2024, 7, 20).timestamp()))])
         self.assertEqual(local_item.watched_calls, 1)
         self.assertEqual(
             query_calls,
@@ -429,14 +482,21 @@ class ImportPipelineTests(unittest.TestCase):
         self.assertEqual(query_calls, [])
         self.assertEqual(played_calls, [])
 
-    def test_discover_rejects_conflicting_imdb_guid_and_handles_search_errors(self):
-        wrong_item = FakeItem("plex://movie/wrong", "Same Title", 2020)
-        wrong_item.guids = [SimpleNamespace(id="imdb://tt9999")]
+    def test_discover_rejects_conflicting_imdb_guids_and_retries_search_errors(self):
+        wrong_primary = FakeItem("imdb://tt9998", "Same Title", 2020)
+        wrong_alternate = FakeItem("plex://movie/wrong", "Same Title", 2020)
+        wrong_alternate.guids = [SimpleNamespace(id="imdb://tt9999")]
+        recovered_item = FakeItem("plex://movie/recovered", "Error Title", 2021)
+        error_title_attempts = 0
 
         def _search(query, limit=10, libtype=None):
+            nonlocal error_title_attempts
             if query == "Error Title":
-                raise RuntimeError("discover unavailable")
-            return [wrong_item]
+                error_title_attempts += 1
+                if error_title_attempts == 1:
+                    raise TimeoutError("discover unavailable")
+                return [recovered_item]
+            return [wrong_primary, wrong_alternate]
 
         account = SimpleNamespace(searchDiscover=_search)
         section = FakeSection("Movies", "movie", [])
@@ -454,28 +514,44 @@ class ImportPipelineTests(unittest.TestCase):
         pipeline = RatingsImportPipeline(self._server(section), account=account)
         plan = pipeline.build_plan(filepath, "Movies", options)
 
-        self.assertEqual([item.status for item in plan.items], ["not_found", "not_found"])
+        self.assertEqual([item.status for item in plan.items], ["not_found", "discover_search_failed"])
+        result = pipeline.apply(plan)
+        self.assertEqual(result.stats["discover_search_failed"], 1)
+        self.assertIn("Retry the import", result.failures[1]["Reason"])
 
-    def test_plex_image_proxy_rejects_non_plex_external_hosts(self):
+        retry_plan = pipeline.build_plan(filepath, "Movies", options)
+        self.assertEqual([item.status for item in retry_plan.items], ["not_found", "will_update"])
+        self.assertEqual(error_title_attempts, 2)
+
+    def test_plex_image_proxy_validates_discover_posters(self):
         controller = RatingsToPlexRatingsController()
-        controller.plex_connection = SimpleNamespace(
-            server=SimpleNamespace(url=lambda thumb, includeToken=True: f"http://local{thumb}")
-        )
-        previous_controller = web.controller
-        previous_config = {
-            "TESTING": web.app.config.get("TESTING"),
-            "REQUIRE_AUTH": web.app.config.get("REQUIRE_AUTH"),
-        }
-        web.controller = controller
-        web.app.config.update(TESTING=True, REQUIRE_AUTH=False)
-        try:
-            resp = web.app.test_client().get(
-                "/api/plex-image?thumb=https://evil.example.com/poster.jpg"
-            )
-            self.assertEqual(resp.status_code, 400)
-        finally:
-            web.controller = previous_controller
-            web.app.config.update(previous_config)
+        server = SimpleNamespace(url=Mock())
+        controller.plex_connection = SimpleNamespace(server=server)
+        with (
+            patch.object(web, "controller", controller),
+            patch.dict(web.app.config, TESTING=True, REQUIRE_AUTH=False),
+            patch.object(web.urllib.request, "build_opener") as build_opener,
+        ):
+            client = web.app.test_client()
+            invalid = client.get("/api/plex-image", query_string={"thumb": "https://example.com/poster.jpg"})
+            self.assertEqual(invalid.status_code, 400)
+            build_opener.assert_not_called()
+
+            poster_url = "https://metadata-static.plex.tv/poster.jpg"
+            upstream = BytesIO(b"poster bytes")
+            upstream.headers = Message()
+            upstream.headers["Content-Type"] = "image/jpeg"
+            build_opener.return_value.open.return_value = upstream
+            poster = client.get("/api/plex-image", query_string={"thumb": poster_url})
+
+            self.assertEqual(poster.status_code, 200)
+            self.assertEqual(poster.data, b"poster bytes")
+            redirect_handler, https_handler = build_opener.call_args.args
+            self.assertIsNone(redirect_handler.redirect_request(None, None, 302, "Found", {}, poster_url))
+            self.assertTrue(https_handler._context.check_hostname)
+            self.assertEqual(https_handler._context.verify_mode, ssl.CERT_REQUIRED)
+            build_opener.return_value.open.assert_called_once_with(poster_url, timeout=10)
+            server.url.assert_not_called()
 
 
 if __name__ == "__main__":

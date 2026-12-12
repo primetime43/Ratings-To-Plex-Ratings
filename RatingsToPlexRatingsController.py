@@ -103,7 +103,6 @@ class RatingsToPlexRatingsController:
     def __init__(self, server=None, log_callback=None):
         self.plex_connection = None
         self.log_callback = log_callback
-        self._discover_cache = {}
         logger.debug("RatingsToPlexRatingsController initialized")
 
     def log_message(self, message, log_filename):
@@ -184,7 +183,6 @@ class RatingsToPlexRatingsController:
         pipeline = RatingsImportPipeline(
             self.plex_connection.server,
             account=getattr(self.plex_connection, "account", None),
-            discover_cache=self._discover_cache,
         )
         return pipeline.build_plan(
             filepath,
@@ -216,7 +214,6 @@ class RatingsToPlexRatingsController:
                 self.plex_connection.server,
                 log=lambda message: self.log_message(message, log_filename),
                 account=getattr(self.plex_connection, "account", None),
-                discover_cache=self._discover_cache,
             )
             plan = pipeline.build_plan(filepath, selected_library, options)
             result = pipeline.apply(plan)
@@ -242,6 +239,7 @@ class RatingsToPlexRatingsController:
                 f"  Missing required fields: {result.stats['missing_fields']}",
                 f"  Invalid rating value: {result.stats['invalid_rating']}",
                 f"  Not found in Plex: {result.stats['not_found']}",
+                f"  Discover search failures: {result.stats['discover_search_failed']}",
                 f"  Type mismatch: {result.stats['type_mismatch']}",
                 f"  Rate failed errors: {result.stats['rate_failed']}",
                 f"  Exported failures: {len(result.failures)}",
