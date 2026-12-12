@@ -211,6 +211,7 @@ _STAT_PATTERNS = [
     ("missing_fields", "Missing required fields:"),
     ("invalid_rating", "Invalid rating value:"),
     ("not_found", "Not found in Plex:"),
+    ("outside_library", "In another library:"),
     ("discover_search_failed", "Discover search failures:"),
     ("type_mismatch", "Type mismatch:"),
     ("rate_failed", "Rate failed errors:"),
@@ -545,6 +546,7 @@ def api_update_ratings():
         "-DRYRUN-": data.get("dryRun", False),
         "-ALLLIBS-": all_libs,
         "-DISCOVER-": bool(data.get("includeDiscover", False)),
+        "-RATING-TIMEZONE-": data.get("ratingTimezone"),
     }
 
     # Reset progress tracking — use expected count of items that will actually
@@ -801,6 +803,7 @@ def api_preview_items():
         "-DRYRUN-": True,
         "-ALLLIBS-": all_libs,
         "-DISCOVER-": bool(data.get("includeDiscover", False)),
+        "-RATING-TIMEZONE-": data.get("ratingTimezone"),
     }
 
     try:

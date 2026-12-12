@@ -440,6 +440,91 @@ class ImportPipelineTests(unittest.TestCase):
         self.assertEqual([item.status for item in plan.items], ["not_found"])
         self.assertEqual(search_calls, [])
 
+    def test_discover_skips_titles_already_in_another_library(self):
+        other_item = FakeItem("imdb://tt2", "Other Movie", 2020)
+        server = SimpleNamespace(library=FakeLibrary([
+            FakeSection("Selected", "movie", []),
+            FakeSection("Other", "movie", [other_item]),
+        ]))
+        account = SimpleNamespace(searchDiscover=Mock(), query=Mock())
+        pipeline = RatingsImportPipeline(server, account=account)
+        filepath = self._write_csv(
+            "other.csv",
+            "Const,Title,Title Type,Your Rating,Year\n"
+            "tt2,Other Movie,Movie,8,2020\n",
+        )
+        options = ImportOptions("IMDb", frozenset({"Movie"}), include_discover=True)
+        plan = pipeline.build_plan(filepath, "Selected", options)
+
+        self.assertEqual(plan.items[0].status, "outside_library")
+        self.assertEqual(pipeline.apply(plan).stats["outside_library"], 1)
+        self.assertEqual(other_item.rate_calls, [])
+        account.searchDiscover.assert_not_called()
+        account.query.assert_not_called()
+
+        all_libraries = ImportOptions("IMDb", frozenset({"Movie"}), include_discover=True, all_libraries=True)
+        plan = pipeline.build_plan(filepath, "Selected", all_libraries)
+        self.assertEqual(pipeline.apply(plan).stats["updated"], 1)
+        self.assertEqual(other_item.rate_calls, [8.0])
+        account.searchDiscover.assert_not_called()
+
+    def test_discover_metadata_failure_does_not_block_local_ratings(self):
+        class MissingGuids(SimpleNamespace):
+            @property
+            def guids(self):
+                raise TimeoutError("metadata unavailable")
+
+        class MissingRating(SimpleNamespace):
+            @property
+            def userRating(self):
+                raise TimeoutError("metadata unavailable")
+
+        candidates = {
+            "Cloud Match": MissingGuids(guid="plex://movie/broken"),
+            "Cloud Rating": MissingRating(guid="imdb://tt3"),
+        }
+        account = SimpleNamespace(searchDiscover=lambda title, **kwargs: [candidates[title]])
+        local_item = FakeItem("imdb://tt1", "Local Movie", 2020)
+        pipeline = RatingsImportPipeline(self._server(FakeSection("Movies", "movie", [local_item])), account=account)
+        filepath = self._write_csv(
+            "missing_metadata.csv",
+            "Const,Title,Title Type,Your Rating,Year\n"
+            "tt1,Local Movie,Movie,7,2020\n"
+            "tt2,Cloud Match,Movie,8,2020\n"
+            "tt3,Cloud Rating,Movie,9,2020\n",
+        )
+        options = ImportOptions("IMDb", frozenset({"Movie"}), include_discover=True)
+        plan = pipeline.build_plan(filepath, "Movies", options)
+
+        self.assertEqual([item.status for item in plan.items], [
+            "will_update", "discover_search_failed", "discover_search_failed",
+        ])
+        self.assertEqual(pipeline.apply(plan).stats["discover_search_failed"], 2)
+        self.assertEqual(local_item.rate_calls, [7.0])
+
+    def test_rating_dates_follow_browser_time_zone_and_daylight_saving(self):
+        local_item = FakeItem("imdb://tt1", "Local Movie", 2020)
+        server = self._server(FakeSection("Movies", "movie", [local_item]))
+        server.query = Mock()
+        server._session = SimpleNamespace(put=Mock())
+        pipeline = RatingsImportPipeline(server)
+        options = ImportOptions.from_values({
+            "-IMDB-": True, "-MOVIE-": True, "-RATING-TIMEZONE-": "America/New_York",
+        })
+        filepath = self._write_csv(
+            "time_zone.csv",
+            "Const,Title,Title Type,Your Rating,Year,Date Rated\n"
+            "tt1,Local Movie,Movie,8,2020,2024-01-20\n"
+            "tt1,Local Movie,Movie,9,2020,2024-07-20\n",
+        )
+
+        self.assertEqual(pipeline.apply(pipeline.build_plan(filepath, "Movies", options)).stats["updated"], 2)
+        timestamps = [int(parse_qs(urlsplit(call.args[0]).query)["ratedAt"][0]) for call in server.query.call_args_list]
+        self.assertEqual(timestamps, [
+            int(datetime.fromisoformat("2024-01-20T05:00:00+00:00").timestamp()),
+            int(datetime.fromisoformat("2024-07-20T04:00:00+00:00").timestamp()),
+        ])
+
     def test_discover_letterboxd_match_and_dry_run_makes_no_writes(self):
         discover_item = FakeItem(
             "plex://movie/abc123",

@@ -239,6 +239,7 @@ class RatingsToPlexRatingsController:
                 f"  Missing required fields: {result.stats['missing_fields']}",
                 f"  Invalid rating value: {result.stats['invalid_rating']}",
                 f"  Not found in Plex: {result.stats['not_found']}",
+                f"  In another library: {result.stats['outside_library']}",
                 f"  Discover search failures: {result.stats['discover_search_failed']}",
                 f"  Type mismatch: {result.stats['type_mismatch']}",
                 f"  Rate failed errors: {result.stats['rate_failed']}",

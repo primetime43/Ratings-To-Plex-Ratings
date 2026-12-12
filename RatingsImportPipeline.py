@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 IMDB_TYPE_TO_PLEX_TYPES = {
@@ -21,6 +22,9 @@ class ImportPipelineError(Exception):
     """Raised when an import plan cannot be built safely."""
 
 
+DISCOVER_SEARCH_FAILURE = "Plex Discover search failed. Retry the import to search again."
+
+
 @dataclass(frozen=True)
 class ImportOptions:
     source: str
@@ -30,6 +34,7 @@ class ImportOptions:
     dry_run: bool = False
     all_libraries: bool = False
     include_discover: bool = False
+    rating_timezone: Optional[ZoneInfo] = None
 
     @classmethod
     def from_values(cls, values: Dict[str, Any]) -> "ImportOptions":
@@ -53,6 +58,12 @@ class ImportOptions:
             if values.get(option_name, False):
                 media_types.add(media_type)
 
+        timezone_name = values.get("-RATING-TIMEZONE-")
+        try:
+            rating_timezone = ZoneInfo(timezone_name) if timezone_name else None
+        except (TypeError, ValueError, ZoneInfoNotFoundError) as error:
+            raise ImportPipelineError("Invalid rating time zone") from error
+
         return cls(
             source=source,
             selected_media_types=frozenset(media_types),
@@ -61,6 +72,7 @@ class ImportOptions:
             dry_run=bool(values.get("-DRYRUN-", False)),
             all_libraries=bool(values.get("-ALLLIBS-", False)),
             include_discover=bool(values.get("-DISCOVER-", False)),
+            rating_timezone=rating_timezone,
         )
 
 
@@ -284,40 +296,27 @@ class RatingsImportPipeline:
         sections: Sequence[Any],
         source: str,
         include_discover: bool = False,
+        other_sections: Sequence[Any] = (),
     ) -> Sequence[MatchedRow]:
         if not validated_rows:
             return []
 
-        guid_lookup: Dict[str, Tuple[Any, Any]] = {}
-        title_lookup: Dict[Tuple[str, str], Tuple[Any, Any]] = {}
-
-        for section in sections:
-            try:
-                section_items = section.all()
-            except Exception as error:
-                section_name = getattr(section, "title", "?")
-                raise ImportPipelineError(
-                    f'Could not scan Plex library "{section_name}": {error}'
-                ) from error
-            for item in section_items:
-                if source == "IMDb":
-                    primary_guid = getattr(item, "guid", None)
-                    if primary_guid:
-                        guid_lookup.setdefault(primary_guid, (item, section))
-                    for guid in getattr(item, "guids", []) or []:
-                        guid_id = getattr(guid, "id", None)
-                        if guid_id:
-                            guid_lookup.setdefault(guid_id, (item, section))
-                elif getattr(item, "type", None) == "movie":
-                    title = (getattr(item, "title", "") or "").lower().strip()
-                    year = str(getattr(item, "year", "") or "")
-                    title_lookup.setdefault((title, year), (item, section))
-
+        local_lookup = self._index_sections(sections, source)
+        outside_library = {}
         discover_results = {}
         if include_discover:
             if self.account is None:
                 raise ImportPipelineError("A Plex account is required to search Discover")
-            discover_results = self._prefetch_discover(validated_rows, guid_lookup, title_lookup, source)
+            pending = [
+                row.parsed for row in validated_rows
+                if not row.status and self._local_key(row.parsed) not in local_lookup
+                and self._discover_query_key(row.parsed, source) is not None
+            ]
+            if pending:
+                outside_library = self._index_sections(other_sections, source)
+                discover_results = self._prefetch_discover(
+                    [row for row in pending if self._local_key(row) not in outside_library], source
+                )
 
         matched_rows: List[MatchedRow] = []
         for validated in validated_rows:
@@ -330,22 +329,32 @@ class RatingsImportPipeline:
                 continue
 
             parsed = validated.parsed
-            if source == "IMDb":
-                match = guid_lookup.get(f"imdb://{parsed.external_id}")
-            else:
-                match = title_lookup.get((parsed.title.lower(), parsed.year))
+            local_key = self._local_key(parsed)
+            match = local_lookup.get(local_key)
             if not match:
-                if include_discover:
-                    query_key = self._discover_query_key(parsed, source)
+                query_key = self._discover_query_key(parsed, source) if include_discover else None
+                if query_key is not None:
+                    if local_key in outside_library:
+                        matched_rows.append(MatchedRow(
+                            validated=validated,
+                            status="outside_library",
+                            reason="Title is in another library on this server",
+                        ))
+                        continue
                     candidates = discover_results.get(query_key, ())
+                    discover_item = None
+                    if candidates:
+                        try:
+                            discover_item = self._match_discover(parsed, candidates)
+                        except Exception:
+                            candidates = None
                     if candidates is None:
                         matched_rows.append(MatchedRow(
                             validated=validated,
                             status="discover_search_failed",
-                            reason="Plex Discover search failed. Retry the import to search again.",
+                            reason=DISCOVER_SEARCH_FAILURE,
                         ))
                         continue
-                    discover_item = self._match_discover(parsed, candidates)
                     if discover_item is not None:
                         matched_rows.append(MatchedRow(
                             validated=validated,
@@ -386,6 +395,37 @@ class RatingsImportPipeline:
             ))
         return matched_rows
 
+    @staticmethod
+    def _local_key(parsed: ParsedRow) -> Tuple[str, str]:
+        if parsed.source == "IMDb":
+            return (f"imdb://{parsed.external_id}", "")
+        return (parsed.title.lower(), parsed.year)
+
+    @staticmethod
+    def _index_sections(sections: Sequence[Any], source: str) -> Dict[Tuple[str, str], Tuple[Any, Any]]:
+        lookup = {}
+        for section in sections:
+            try:
+                section_items = section.all()
+            except Exception as error:
+                raise ImportPipelineError(
+                    f'Could not scan Plex library "{getattr(section, "title", "?")}": {error}'
+                ) from error
+            for item in section_items:
+                if source == "IMDb":
+                    primary_guid = getattr(item, "guid", None)
+                    if primary_guid:
+                        lookup.setdefault((primary_guid, ""), (item, section))
+                    for guid in getattr(item, "guids", []) or []:
+                        guid_id = getattr(guid, "id", None)
+                        if guid_id:
+                            lookup.setdefault((guid_id, ""), (item, section))
+                elif getattr(item, "type", None) == "movie":
+                    title = (getattr(item, "title", "") or "").lower().strip()
+                    year = str(getattr(item, "year", "") or "")
+                    lookup.setdefault((title, year), (item, section))
+        return lookup
+
     def plan(
         self,
         matched_rows: Sequence[MatchedRow],
@@ -396,17 +436,31 @@ class RatingsImportPipeline:
         for matched in matched_rows:
             parsed = matched.validated.parsed
             item = matched.plex_item
-            current_rating = self._current_rating(item) if item is not None else None
-            if matched.status:
-                status = matched.status
-            elif (
-                not options.force_overwrite
-                and current_rating is not None
-                and abs(current_rating - matched.validated.new_rating) < 0.01
-            ):
-                status = "unchanged"
-            else:
-                status = "will_update"
+            reason = matched.reason
+            status = matched.status
+            title, year, thumb = parsed.title, parsed.year, None
+            current_rating = None
+            if item is not None:
+                try:
+                    current_rating = self._current_rating(item)
+                    title = getattr(item, "title", None) or title
+                    year = str(getattr(item, "year", None) or year)
+                    thumb = getattr(item, "thumb", None)
+                except Exception:
+                    if not matched.is_discover:
+                        raise
+                    item = None
+                    status = "discover_search_failed"
+                    reason = DISCOVER_SEARCH_FAILURE
+            if not status:
+                if (
+                    not options.force_overwrite
+                    and current_rating is not None
+                    and abs(current_rating - matched.validated.new_rating) < 0.01
+                ):
+                    status = "unchanged"
+                else:
+                    status = "will_update"
 
             plan_items.append(PlanItem(
                 parsed=parsed,
@@ -414,12 +468,12 @@ class RatingsImportPipeline:
                 matched=item is not None,
                 new_rating=matched.validated.new_rating,
                 current_rating=current_rating,
-                title=(getattr(item, "title", None) or parsed.title),
-                year=str(getattr(item, "year", None) or parsed.year),
-                thumb=getattr(item, "thumb", None) if item is not None else None,
+                title=title,
+                year=year,
+                thumb=thumb,
                 plex_item=item,
                 section=matched.section,
-                reason=matched.reason,
+                reason=reason,
                 is_discover=matched.is_discover,
             ))
         return ImportPlan(
@@ -437,6 +491,12 @@ class RatingsImportPipeline:
         max_items: int = 0,
     ) -> ImportPlan:
         sections = self._resolve_sections(selected_library, options.all_libraries)
+        other_sections = []
+        if options.include_discover and not options.all_libraries:
+            other_sections = [
+                section for section in self._resolve_sections("", True)
+                if section.title != selected_library
+            ]
         parsed = self.parse(filepath, options, max_items=max_items)
         validated = self.validate(parsed)
         matched = self.match(
@@ -444,6 +504,7 @@ class RatingsImportPipeline:
             sections,
             options.source,
             include_discover=options.include_discover,
+            other_sections=other_sections,
         )
         return self.plan(matched, parsed, options)
 
@@ -456,6 +517,7 @@ class RatingsImportPipeline:
             "missing_fields": 0,
             "invalid_rating": 0,
             "not_found": 0,
+            "outside_library": 0,
             "discover_search_failed": 0,
             "type_mismatch": 0,
             "rate_failed": 0,
@@ -493,12 +555,13 @@ class RatingsImportPipeline:
                 elif item.parsed.rated_date_text:
                     try:
                         rated_date = date.fromisoformat(item.parsed.rated_date_text)
-                        if rated_date > date.today():
-                            raise ValueError("rating date is in the future")
-                        local_midnight = datetime.combine(rated_date, time.min).astimezone()
+                        local_midnight = datetime.combine(rated_date, time.min, tzinfo=plan.options.rating_timezone)
                         rated_at = int(local_midnight.timestamp())
+                        if rated_at > datetime.now().timestamp():
+                            raise ValueError("rating date is in the future")
                         date_note = f" with rating date {rated_date.isoformat()}"
                     except (ValueError, OverflowError, OSError):
+                        rated_at = None
                         date_note = " using Plex's current date (invalid CSV rating date)"
                 if plan.options.dry_run:
                     message = (
@@ -558,21 +621,11 @@ class RatingsImportPipeline:
 
     def _prefetch_discover(
         self,
-        validated_rows: Sequence[ValidatedRow],
-        guid_lookup: Dict[str, Tuple[Any, Any]],
-        title_lookup: Dict[Tuple[str, str], Tuple[Any, Any]],
+        rows: Sequence[ParsedRow],
         source: str,
     ) -> Dict[Tuple[str, str], Optional[Sequence[Any]]]:
         pending: Dict[Tuple[str, str], str] = {}
-        for validated in validated_rows:
-            if validated.status:
-                continue
-            parsed = validated.parsed
-            if source == "IMDb":
-                if f"imdb://{parsed.external_id}" in guid_lookup:
-                    continue
-            elif (parsed.title.lower(), parsed.year) in title_lookup:
-                continue
+        for parsed in rows:
             key = self._discover_query_key(parsed, source)
             if key is not None:
                 pending.setdefault(key, parsed.title)

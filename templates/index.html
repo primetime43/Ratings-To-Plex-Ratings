@@ -177,6 +177,7 @@
     <script>
     (function() {
         var csrfToken = {{ csrf_token | tojson }};
+        var ratingTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
         function apiHeaders(headers) {
             var result = new Headers(headers || {});
             result.set('X-CSRF-Token', csrfToken);
@@ -412,6 +413,7 @@
                     { label: 'Total items', value: stats.total_items || 0, cls: '' },
                     { label: 'Skipped unchanged', value: stats.skipped_unchanged || 0, cls: 'yellow' },
                     { label: 'Not on server', value: stats.not_found || 0, cls: stats.not_found ? 'red' : '' },
+                    { label: 'In another library', value: stats.outside_library || 0, cls: stats.outside_library ? 'yellow' : '' },
                     { label: 'Discover search failures', value: stats.discover_search_failed || 0, cls: stats.discover_search_failed ? 'red' : '' },
                     { label: 'Invalid rating', value: stats.invalid_rating || 0, cls: stats.invalid_rating ? 'red' : '' },
                     { label: 'Type mismatch', value: stats.type_mismatch || 0, cls: stats.type_mismatch ? 'yellow' : '' },
@@ -657,7 +659,8 @@
                     tvMovie: $('chk-tv-movie').checked,
                     forceOverwrite: $('chk-force-overwrite').checked,
                     markWatched: $chkWatched.checked,
-                    includeDiscover: $('chk-include-discover').checked
+                    includeDiscover: $('chk-include-discover').checked,
+                    ratingTimezone: ratingTimezone
                 })
             })
             .then(function(r) { return r.json(); })
@@ -693,7 +696,7 @@
                 var eff = getEffectiveStatus(i);
                 if (previewFilter === 'will_update') return eff === 'will_update';
                 if (previewFilter === 'unchanged') return eff === 'unchanged';
-                if (previewFilter === 'not_found') return !i.matched;
+                if (previewFilter === 'not_found') return eff === 'not_found';
                 return true;
             });
         }
@@ -702,7 +705,7 @@
             var all = previewAllItems.length;
             var willUpdate = previewAllItems.filter(function(i) { return getEffectiveStatus(i) === 'will_update'; }).length;
             var unchanged = previewAllItems.filter(function(i) { return getEffectiveStatus(i) === 'unchanged'; }).length;
-            var notFound = previewAllItems.filter(function(i) { return !i.matched; }).length;
+            var notFound = previewAllItems.filter(function(i) { return getEffectiveStatus(i) === 'not_found'; }).length;
             $('count-all').textContent = '(' + all + ')';
             $('count-will-update').textContent = '(' + willUpdate + ')';
             $('count-unchanged').textContent = '(' + unchanged + ')';
@@ -763,6 +766,7 @@
                     'will_update': 'Will Update',
                     'unchanged': 'Unchanged',
                     'not_found': 'Not on Server',
+                    'outside_library': 'In Another Library',
                     'discover_search_failed': 'Discover Search Failed',
                     'type_mismatch': 'Type Mismatch',
                     'invalid_rating': 'Invalid Rating',
@@ -899,6 +903,7 @@
                     forceOverwrite: $('chk-force-overwrite').checked,
                     dryRun: $('chk-dry-run').checked,
                     includeDiscover: $('chk-include-discover').checked,
+                    ratingTimezone: ratingTimezone,
                     expectedTotal: expectedTotal || undefined
                 })
             })
